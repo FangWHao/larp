@@ -96,6 +96,7 @@ use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
+use crate::framewaits::{self, PresentPart};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
@@ -1189,6 +1190,11 @@ enum Shown {
     Kept,
 }
 
+enum ShowFrom {
+    Title,
+    Pacer,
+}
+
 /// A late pacer cannot display pictures at deadlines already passed.
 /// Keep the newest one due, but never skip the title's own picture.
 fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
@@ -1395,7 +1401,7 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
+    fn show(&mut self, host: &Host, shown: Shown, from: ShowFrom) {
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1452,14 +1458,19 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(from);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, from: ShowFrom) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let flags = crate::host::present_flags();
+        let result = {
+            let _timed = matches!(from, ShowFrom::Pacer).then(|| framewaits::present_part(PresentPart::PacerPresent));
+            // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+            unsafe { self.swap_chain.Present(0, flags) }
+        };
+        crate::host::presented(result);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1475,7 +1486,7 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, Shown::Kept, ShowFrom::Title);
                 }
             }
         }
@@ -2034,7 +2045,10 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
-    let mut presenting = held(&PRESENTING);
+    let mut presenting = {
+        let _timed = framewaits::present_part(PresentPart::TitleLockWait);
+        held(&PRESENTING)
+    };
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -2330,7 +2344,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.show(host, Shown::Kept, ShowFrom::Title);
         return true;
     }
     p.failures = 0;
@@ -2340,7 +2354,7 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    p.show(host, Shown::Generated(0), ShowFrom::Title);
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
@@ -2395,7 +2409,18 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    // Condvar waits release the mutex, so end the hold before waiting
+    // and start the next one only after the mutex has been reacquired.
+    let wait = |presenting, hold, timeout| {
+        drop(hold);
+        let presenting = match timeout {
+            Some(timeout) => WAITING.wait_timeout(presenting, timeout).unwrap_or_else(|e| e.into_inner()).0,
+            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
+        };
+        (presenting, framewaits::present_part(PresentPart::PacerLockHold))
+    };
     let mut presenting = held(&PRESENTING);
+    let mut hold = framewaits::present_part(PresentPart::PacerLockHold);
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
@@ -2422,29 +2447,25 @@ fn pacer() {
                     *at += shift;
                 }
             } else {
-                presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                (presenting, hold) = wait(presenting, hold, Some(Duration::from_micros(500)));
                 continue;
             }
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
-        presenting = match due {
-            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
+        match due {
+            None => (presenting, hold) = wait(presenting, hold, None),
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    (presenting, hold) = wait(presenting, hold, Some(at - now));
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+                        p.show(host, shown, ShowFrom::Pacer);
                     }
-                    presenting
                 }
             }
         };

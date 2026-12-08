@@ -137,11 +137,42 @@ impl Drop for Timed {
     fn drop(&mut self) {
         let Some((what, since)) = self.0 else { return };
         INSIDE.set(false);
-        let us = since.elapsed().as_micros() as u64;
-        let sum = &IN[what as usize];
-        sum[0].fetch_add(1, Relaxed);
-        sum[1].fetch_add(us, Relaxed);
-        sum[2].fetch_max(us, Relaxed);
+        add(&IN[what as usize], since);
+    }
+}
+
+fn add(sum: &[AtomicU64; 3], since: Instant) {
+    let us = since.elapsed().as_micros() as u64;
+    sum[0].fetch_add(1, Relaxed);
+    sum[1].fetch_add(us, Relaxed);
+    sum[2].fetch_max(us, Relaxed);
+}
+
+/// Overlapping intervals inside frame generation's present path.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum PresentPart {
+    TitleLockWait,
+    PacerLockHold,
+    PacerPresent,
+}
+
+const PART_NAMES: [&str; 3] = ["title lock wait", "pacer lock hold", "pacer DXGI Present"];
+static PARTS: [[AtomicU64; 3]; PART_NAMES.len()] = [const { [const { AtomicU64::new(0) }; 3] }; PART_NAMES.len()];
+
+pub(crate) struct PresentTimed(Option<(PresentPart, Instant)>);
+
+/// Times work within (and on another thread alongside) the title's
+/// present. These intervals leave the title-call nesting guard alone.
+pub(crate) fn present_part(part: PresentPart) -> PresentTimed {
+    PresentTimed(crate::cardzones::times().then(|| (part, Instant::now())))
+}
+
+impl Drop for PresentTimed {
+    fn drop(&mut self) {
+        if let Some((part, since)) = self.0 {
+            add(&PARTS[part as usize], since);
+        }
     }
 }
 
@@ -328,16 +359,15 @@ pub(crate) fn report(frames: f64) {
              ExecuteCommandLists begun: {executes}",
         );
     }
-    let calls: Vec<String> = IN
-        .iter()
-        .zip(NAMES)
-        .filter_map(|(sum, name)| {
-            let [n, us, longest] = sum.each_ref().map(|c| c.swap(0, Relaxed));
-            (n > 0).then(|| {
-                format!("{name} {:.2} ({:.1}, {:.2})", us as f64 / 1e3 / frames, n as f64 / frames, longest as f64 / 1e3)
-            })
-        })
-        .collect();
+    let parts = describe(&PARTS, &PART_NAMES, frames);
+    if !parts.is_empty() {
+        tracing::info!(
+            "frame generation present timing (LARP_CARD_TIMES), per title frame over {frames:.0} frames: overlapping \
+             intervals as ms inside (samples a frame, longest in ms): {}",
+            parts.join("; "),
+        );
+    }
+    let calls = describe(&IN, &NAMES, frames);
     let [slept, slept_us] = SLEPT.each_ref().map(|c| c.swap(0, Relaxed));
     let mut sums = std::mem::take(&mut FENCES.lock().unwrap_or_else(|e| e.into_inner()).sums);
     sums.sort_by_key(|s| std::cmp::Reverse(s.1[0]));
@@ -364,4 +394,42 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+fn describe(sums: &[[AtomicU64; 3]], names: &[&str], frames: f64) -> Vec<String> {
+    sums.iter()
+        .zip(names)
+        .filter_map(|(sum, name)| {
+            let [n, us, longest] = sum.each_ref().map(|c| c.swap(0, Relaxed));
+            (n > 0).then(|| {
+                format!("{name} {:.2} ({:.1}, {:.2})", us as f64 / 1e3 / frames, n as f64 / frames, longest as f64 / 1e3)
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn present_parts_nest_without_resetting_title_call() {
+        let count = |part: PresentPart| PARTS[part as usize][0].load(Relaxed);
+        let holds = count(PresentPart::PacerLockHold);
+        let presents = count(PresentPart::PacerPresent);
+
+        INSIDE.set(true);
+        let title = Timed(Some((Call::Present, Instant::now())));
+        let hold = PresentTimed(Some((PresentPart::PacerLockHold, Instant::now())));
+        drop(PresentTimed(Some((PresentPart::PacerPresent, Instant::now()))));
+        assert!(INSIDE.get());
+        assert_eq!(count(PresentPart::PacerPresent), presents + 1);
+        assert_eq!(count(PresentPart::PacerLockHold), holds);
+
+        drop(hold);
+        assert!(INSIDE.get());
+        assert_eq!(count(PresentPart::PacerLockHold), holds + 1);
+        drop(title);
+        assert!(!INSIDE.get());
+    }
 }
