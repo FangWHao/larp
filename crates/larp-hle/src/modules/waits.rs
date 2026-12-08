@@ -3,6 +3,8 @@
 //! polls sleep where its render thread ends a frame and where one of its
 //! pools has run out, and only the place tells those apart.
 //!
+//! With `LARP_CARD_TIMES`, also report long title-imported object waits.
+//!
 //! The optional `LARP_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
 //! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
 #![allow(non_snake_case)]
@@ -11,8 +13,11 @@ use std::hint::spin_loop;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+use larp_gpu::framewaits;
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, SetLastError, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::System::Threading::{
+    GetCurrentThreadId, WaitForMultipleObjects as host_wait_for_multiple_objects,
     WaitForSingleObject as host_wait_for_single_object,
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
@@ -146,30 +151,109 @@ fn wait_ex_with_spin(
     wait_with_spin(timeout_ms, spin_us, |timeout| wait(timeout, alertable))
 }
 
+/// Times one call without exposing the instrumentation's Win32 last error.
+#[inline]
+fn observed_wait(enabled: bool, wait: impl FnOnce() -> u32, report: impl FnOnce(Duration, u32)) -> u32 {
+    if !enabled {
+        return wait();
+    }
+    // SAFETY: these functions read or restore this thread's last-error value.
+    let before = unsafe { GetLastError() };
+    let start = Instant::now();
+    unsafe { SetLastError(before) };
+    let result = wait();
+    let after = unsafe { GetLastError() };
+    let elapsed = start.elapsed();
+    if elapsed > framewaits::SLOW_WAIT {
+        report(elapsed, result);
+    }
+    unsafe { SetLastError(after) };
+    result
+}
+
+#[cold]
+fn report_wait(api: &'static str, timeout_ms: u32, elapsed: Duration, result: u32) {
+    let caller = runtime::main_image().and_then(|base| {
+        let size = runtime::image_size(base);
+        let mut frames = [std::ptr::null_mut(); 12];
+        // SAFETY: fills at most `frames.len()` entries; the hash is unused.
+        let n = unsafe {
+            RtlCaptureStackBackTrace(
+                0,
+                frames.len() as u32,
+                frames.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        frames[..usize::from(n)].iter().find_map(|&frame| {
+            (frame as usize).checked_sub(base).filter(|&rva| rva < size)
+        })
+    });
+    // SAFETY: a query of this thread's native ID.
+    let tid = unsafe { GetCurrentThreadId() };
+    tracing::info!(
+        api,
+        tid,
+        // The stack may stop above the title or come from another image.
+        caller_rva = %format_args!("{:#x}", caller.unwrap_or(0)),
+        elapsed_us = elapsed.as_micros() as u64,
+        timeout_ms,
+        result = %format_args!("{result:#x}"),
+        frame = larp_gpu::frame::current(),
+        "slow title object wait (LARP_CARD_TIMES)"
+    );
+}
+
 /// The title's WaitForSingleObject, with the optional poll-before-block path.
 extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
-    wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
-        host_wait_for_single_object(handle, timeout)
-    })
+    observed_wait(
+        framewaits::enabled(),
+        || {
+            wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
+                host_wait_for_single_object(handle, timeout)
+            })
+        },
+        |elapsed, result| report_wait("WaitForSingleObject", timeout_ms, elapsed, result),
+    )
 }
 
 /// The title's WaitForSingleObjectEx; alertable waits are never polled.
 extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
-    wait_ex_with_spin(
-        timeout_ms,
-        wait_spin_us(),
-        alertable,
-        |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
+    observed_wait(
+        framewaits::enabled(),
+        || {
+            wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| unsafe {
+                host_wait_for_single_object_ex(handle, timeout, alertable)
+            })
+        },
+        |elapsed, result| report_wait("WaitForSingleObjectEx", timeout_ms, elapsed, result),
+    )
+}
+
+extern "system" fn WaitForMultipleObjects(
+    count: u32,
+    handles: *const HANDLE,
+    all: i32,
+    timeout_ms: u32,
+) -> u32 {
+    observed_wait(
+        framewaits::enabled(),
+        // SAFETY: forward the title's original arguments without reading its array.
+        || unsafe { host_wait_for_multiple_objects(count, handles, all, timeout_ms) },
+        |elapsed, result| report_wait("WaitForMultipleObjects", timeout_ms, elapsed, result),
     )
 }
 
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
-    // Do not install wait hooks at all unless explicitly enabled. The default
-    // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    // The default path installs no object-wait hooks.
+    let observe = framewaits::enabled();
+    if wait_spin_us() != 0 || observe {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
+    }
+    if observe {
+        exports.push(hle_export!(WaitForMultipleObjects));
     }
 
     HleModule {
@@ -182,7 +266,7 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
     };
@@ -195,6 +279,61 @@ mod tests {
         assert_eq!(parse_wait_spin_us(Some("200")), 200);
         assert_eq!(parse_wait_spin_us(Some("201")), MAX_WAIT_SPIN_US);
         assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
+    }
+
+    #[test]
+    fn long_wait_preserves_the_waits_last_error_and_result() {
+        const BEFORE_WAIT: u32 = 1234;
+        const AFTER_WAIT: u32 = 5678;
+        const DURING_REPORT: u32 = 9012;
+        // SAFETY: these functions read or set this test thread's last error.
+        unsafe { SetLastError(BEFORE_WAIT) };
+        let mut reported = false;
+        let result = observed_wait(
+            true,
+            || {
+                assert_eq!(unsafe { GetLastError() }, BEFORE_WAIT);
+                std::thread::sleep(framewaits::SLOW_WAIT + Duration::from_millis(5));
+                unsafe { SetLastError(AFTER_WAIT) };
+                WAIT_FAILED
+            },
+            |elapsed, result| {
+                assert!(elapsed > framewaits::SLOW_WAIT);
+                assert_eq!(result, WAIT_FAILED);
+                reported = true;
+                unsafe { SetLastError(DURING_REPORT) };
+            },
+        );
+        let error = unsafe { GetLastError() };
+        assert!(reported);
+        assert_eq!(result, WAIT_FAILED);
+        assert_eq!(error, AFTER_WAIT);
+    }
+
+    #[test]
+    fn observed_multi_wait_returns_the_signaled_index_and_consumes_it_once() {
+        // SAFETY: create two auto-reset events owned by this test.
+        let first = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        let second = unsafe { CreateEventW(std::ptr::null(), 0, 1, std::ptr::null()) };
+        assert!(!first.is_null() && !second.is_null());
+        let handles = [first, second];
+        let mut calls = 0;
+        let result = observed_wait(
+            true,
+            || {
+                calls += 1;
+                // SAFETY: the two live handles and their array outlive the wait.
+                unsafe { host_wait_for_multiple_objects(2, handles.as_ptr(), 0, 0) }
+            },
+            |_, _| {},
+        );
+        assert_eq!(result, WAIT_OBJECT_0 + 1);
+        assert_eq!(calls, 1);
+        // SAFETY: the event is live and its only signal was consumed by the wait above.
+        assert_eq!(unsafe { host_wait_for_single_object(second, 0) }, WAIT_TIMEOUT);
+        // SAFETY: close the two handles created above.
+        assert_ne!(unsafe { CloseHandle(first) }, 0);
+        assert_ne!(unsafe { CloseHandle(second) }, 0);
     }
 
     #[test]

@@ -7169,6 +7169,7 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
+#[track_caller]
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
@@ -7191,10 +7192,24 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     drop(zone);
     stood(waiting);
     working(was_working);
-    let us = waiting.elapsed().as_micros() as u64;
+    let elapsed = waiting.elapsed();
+    let us = elapsed.as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    if elapsed > crate::framewaits::SLOW_WAIT && crate::framewaits::enabled() {
+        let reason = match why {
+            WHY_SYNC => "relay: synchronous submission or present",
+            WHY_VALUE => "relay: waiting for a memory value",
+            WHY_STALE => "relay: title memory changed under shader writes",
+            WHY_READ => "relay: title memory read",
+            WHY_RUN => "relay: a layer step",
+            WHY_MOST => "relay: too many outstanding lists",
+            WHY_FENCE => "relay: blocking fence wait",
+            _ => "relay: settle",
+        };
+        crate::framewaits::report_wait(reason, elapsed, Some(std::panic::Location::caller()));
+    }
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -14095,25 +14110,31 @@ fn wait_long(event: HANDLE, what: &str) {
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
+#[track_caller]
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+    let start = crate::framewaits::enabled().then(std::time::Instant::now);
     #[cfg(feature = "diagnostics")]
     {
-        let started = std::time::Instant::now();
+        let started = start.unwrap_or_else(std::time::Instant::now);
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        if unsafe { WaitForSingleObject(event, 10_000) } == windows::Win32::Foundation::WAIT_TIMEOUT {
+            tracing::warn!(what, "card wait: not ended after 10 s");
+            unfinished_flights();
+            wait_long(event, what);
+            tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
         }
-        tracing::warn!(what, "card wait: not ended after 10 s");
-        unfinished_flights();
-        wait_long(event, what);
-        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
         // SAFETY: an event of ours.
         unsafe { WaitForSingleObject(event, INFINITE) };
+    }
+    if let Some(start) = start {
+        let elapsed = start.elapsed();
+        if elapsed > crate::framewaits::SLOW_WAIT {
+            crate::framewaits::report_wait(what, elapsed, Some(std::panic::Location::caller()));
+        }
     }
 }
 

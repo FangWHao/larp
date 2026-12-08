@@ -34,6 +34,26 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+/// Individual waits longer than this are reported alongside the frame sums.
+pub const SLOW_WAIT: Duration = Duration::from_millis(60);
+
+/// Whether to collect the optional timing diagnostics (`LARP_CARD_TIMES`).
+pub fn enabled() -> bool {
+    crate::cardzones::times()
+}
+
+#[cold]
+pub(crate) fn report_wait(what: &'static str, elapsed: Duration, caller: Option<&std::panic::Location<'_>>) {
+    tracing::info!(
+        what,
+        tid = crate::host::thread_id(),
+        caller = ?caller,
+        elapsed_us = elapsed.as_micros() as u64,
+        frame = crate::frame::current(),
+        "slow layer call (LARP_CARD_TIMES)"
+    );
+}
+
 /// A call of the title's into the layer that its frame's threads make.
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -137,11 +157,15 @@ impl Drop for Timed {
     fn drop(&mut self) {
         let Some((what, since)) = self.0 else { return };
         INSIDE.set(false);
-        let us = since.elapsed().as_micros() as u64;
+        let elapsed = since.elapsed();
+        let us = elapsed.as_micros() as u64;
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);
         sum[1].fetch_add(us, Relaxed);
         sum[2].fetch_max(us, Relaxed);
+        if elapsed > SLOW_WAIT {
+            report_wait(NAMES[what as usize], elapsed, None);
+        }
     }
 }
 
